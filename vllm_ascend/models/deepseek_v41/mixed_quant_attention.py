@@ -243,6 +243,36 @@ def _resolve_window_indices(q, metadata, window_size):
     return indices[: q.shape[0]], lengths[: q.shape[0]]
 
 
+# The packaged mixed-quant sparse MLA kernel fixes its query-head count at
+# compile time (N1 below).  Tensor parallelism shards the model's 64 query
+# heads across ranks, so a TP-local query can be narrower than N1.  Pad the
+# local query and sink heads up to N1 before the call and slice the output
+# back: attention is independent per query head, padded heads only produce
+# rows that are discarded, and the matching zero sink keeps those rows
+# numerically well-defined.  Keep this in sync with the head count the
+# metadata builder passes to the task planner (see
+# ``dsa_v41.build_a5_smla_metadata``).
+MIXED_QUANT_QUERY_HEADS = 64
+
+
+def _pad_query_heads_to_abi(q: torch.Tensor, sinks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pad TP-local query/sink heads to the operator's fixed head count."""
+    heads = q.shape[1]
+    if heads == MIXED_QUANT_QUERY_HEADS:
+        return q, sinks.detach().float().contiguous()
+    if heads > MIXED_QUANT_QUERY_HEADS:
+        raise ValueError(
+            f"query has {heads} heads; the packaged mixed-quant sparse MLA kernel supports at most "
+            f"{MIXED_QUANT_QUERY_HEADS}"
+        )
+    pad = MIXED_QUANT_QUERY_HEADS - heads
+    # F.pad preserves the input layout for contiguous queries; the explicit
+    # contiguity guards strided graph views the external kernel cannot read.
+    q_padded = torch.nn.functional.pad(q, (0, 0, 0, pad)).contiguous()
+    sinks_padded = torch.nn.functional.pad(sinks.detach().float(), (0, pad)).contiguous()
+    return q_padded, sinks_padded
+
+
 def qsmla(
     q,
     ori_kv,
@@ -255,6 +285,8 @@ def qsmla(
     softmax_scale,
     compressed_lengths=None,
 ):
+    num_local_heads = q.shape[1]
+    q, sinks = _pad_query_heads_to_abi(q, sinks)
     ori_indices, ori_lengths = _resolve_window_indices(q, metadata, window_size)
     has_cmp = cmp_kv is not None
     if has_cmp:
@@ -282,7 +314,7 @@ def qsmla(
         seqused_cmp_kv=metadata.attention.cache_seq_lens if has_cmp else None,
         ori_topk_length=ori_lengths,
         cmp_topk_length=cmp_lengths if has_cmp else None,
-        sinks=sinks.detach().float().contiguous(),
+        sinks=sinks,
         metadata=task_metadata,
         quant_mode=1,
         softmax_scale=softmax_scale,
@@ -290,6 +322,8 @@ def qsmla(
         layout_kv="PA_BBND",
         return_softmax_lse=False,
     )
+    if num_local_heads != MIXED_QUANT_QUERY_HEADS:
+        output = output[:, :num_local_heads].contiguous()
     return output
 
 

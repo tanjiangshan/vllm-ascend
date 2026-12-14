@@ -1,0 +1,10 @@
+# Release note fragment template.
+#
+# Copy this file to release_notes/fragments/<PR number>.yaml and fill it in.
+# Add a fragment in the same PR that introduces a user-facing change.
+# See release_notes/README.md for when a fragment is needed and the field rules.
+pr: 00000
+entries:
+  # category: feature | hardware | performance | dependency | breaking | config | documentation | bugfix | other
+  - category: bugfix
+    text: DeepSeek-V4.1-Flash on Ascend 950DT Products no longer aborts mid-request with "N1 must be 64 (the only supported query-head count), got 32" when `--tensor-parallel-size` is greater than 1; prefill and decode now pad TP-local query heads to the packaged mixed-quant sparse MLA operator's fixed head count and slice the output back. The padded heads add compute, so the sparse-MLA kernel itself gains no tensor-parallel speedup; single-card TP1 deployments are unchanged.
